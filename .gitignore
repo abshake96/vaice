@@ -1,0 +1,40 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+
+# Virtual environments
+.venv
+
+# Model weights (downloaded separately, not committed)
+models/
+
+# Bootstrapped llama-server binary + runtime logs (auto-downloaded)
+.bin/
+
+# User-edited system prompt + future settings
+.config/
+
+# Nuitka build artifacts + packaged app
+main.build/
+main.dist/
+main.app/
+main.onefile-build/
+dist/
+
+# macOS noise
+.DS_Store
+
+# Lint / type caches
+.ruff_cache/
+.mypy_cache/
+.pytest_cache/
+
+# Stray model weights (always downloaded, never committed)
+*.gguf
+
+# Runtime logs
+*.log
