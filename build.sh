@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build Vaice.app via Nuitka (macOS arm64, accessory / menu-bar app).
-# Models + llama-server binary are downloaded by the app on first launch into
-# ~/Library/Application Support/Vaice — they are NOT bundled.
+# The MLX model is downloaded on first launch into ~/Library/Application Support/Vaice
+# — it is NOT bundled.
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -29,8 +29,9 @@ uv run --group dev python -m nuitka main.py \
     --include-package=sounddevice \
     --include-package=soundfile \
     --include-package=pyperclip \
+    --include-package=mlx \
+    --include-package=mlx_vlm \
     --include-package=huggingface_hub \
-    --include-package=httpx \
     --include-module=paths \
     --include-module=config \
     --include-module=menubar \
@@ -66,4 +67,4 @@ echo
 echo "✅ Built $OUTPUT_DIR/$APP_NAME.app"
 echo "Launch with:  open $OUTPUT_DIR/$APP_NAME.app"
 echo "Runtime data: ~/Library/Application Support/$APP_NAME/"
-echo "Logs:         ~/Library/Logs/$APP_NAME/server.log"
+echo "Logs:         ~/Library/Logs/$APP_NAME/app.log"

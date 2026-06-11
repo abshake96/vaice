@@ -36,5 +36,9 @@ dist/
 # Stray model weights (always downloaded, never committed)
 *.gguf
 
-# Runtime logs
+# Runtime logs + captured audio
 *.log
+.logs/
+
+# Dev scratch notes
+mlx_vlm_guide.md

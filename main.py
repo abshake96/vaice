@@ -1,31 +1,35 @@
 """Voice dictation PoC: hold Right Option → speak → release → cleaned transcript pasted at cursor.
 
-The menu-bar UI comes up immediately; bootstrap (binary + model download +
-llama-server spawn) runs on a worker thread and reports progress through the
-menu-bar status item. Logs go to ~/Library/Logs/Vaice/app.log when bundled.
+The menu-bar UI comes up immediately; model bootstrap runs on a worker thread
+and reports progress through the menu-bar status item. Inference is in-process
+via mlx-vlm (no external server). Logs go to ~/Library/Logs/Vaice/app.log when bundled.
 """
 
-import base64
-import io
 import queue
 import sys
 import threading
 import time
 import traceback
 
-import httpx
 import numpy as np
 import pyperclip
 import sounddevice as sd
 import soundfile as sf
 from pynput import keyboard
 
+# NOTE: mlx_vlm is imported lazily on the inference thread (see _bootstrap_worker),
+# NOT here. At import time mlx_vlm binds a per-thread GPU stream, and generate()
+# must run on that same thread — importing it on the main thread is what caused
+# "RuntimeError: There is no Stream(gpu, 1) in current thread."
+
 import config
 import menubar
 import paths
 import runtime
 
-SERVER_URL = ""  # populated by bootstrap worker
+MODEL, PROCESSOR = None, None  # populated by bootstrap worker
+generate = None  # mlx_vlm.generate — bound lazily on the inference thread
+apply_chat_template = None  # mlx_vlm.prompt_utils — bound lazily on the inference thread
 SAMPLE_RATE = 16_000
 MAX_SECONDS = 30  # Gemma 4 audio encoder hard cap
 PTT_KEY = keyboard.Key.alt_r
@@ -33,13 +37,13 @@ _KEYUP_SETTLE_S = 0.08
 _PASTE_SETTLE_S = 0.15
 
 _audio_q: queue.Queue[np.ndarray] = queue.Queue()
+_job_q: queue.Queue[np.ndarray] = queue.Queue()  # captures handed to the inference thread
 _stream: sd.InputStream | None = None
 _recording = False
 _controller = keyboard.Controller()
 _worker_busy = threading.Lock()
 _quit_event = threading.Event()
 _menubar: menubar.VaiceMenuBar | None = None
-_server_proc = None
 _listener: keyboard.Listener | None = None
 
 
@@ -133,9 +137,21 @@ def _stop_recording() -> np.ndarray | None:
 
 
 def _transcribe_and_paste(audio: np.ndarray) -> None:
-    """Worker body: send audio to llama-server, print + paste the cleaned transcript."""
-    if not _worker_busy.acquire(blocking=False):
-        print("[busy] already transcribing; dropping this capture", file=sys.stderr)
+    """Run mlx_vlm inference on captured audio, paste the result.
+
+    MUST be called on the inference thread (the one that imported mlx_vlm and
+    loaded the model). mlx_vlm binds a per-thread GPU stream at import time and
+    generate() asserts that stream exists on the calling thread; running it on
+    any other thread raises:
+        RuntimeError: There is no Stream(gpu, 1) in current thread.
+    The caller (_bootstrap_worker's inference loop) holds _worker_busy for us.
+    """
+    global MODEL, PROCESSOR
+
+    if MODEL is None or PROCESSOR is None:
+        print("[err] model not loaded yet", file=sys.stderr)
+        if _menubar:
+            _menubar.set_idle()
         return
     if _menubar:
         _menubar.set_transcribing()
@@ -143,44 +159,47 @@ def _transcribe_and_paste(audio: np.ndarray) -> None:
         duration = len(audio) / SAMPLE_RATE
         print(f"[rec] {duration:.1f}s captured, transcribing…", flush=True)
 
-        buf = io.BytesIO()
-        sf.write(buf, audio, SAMPLE_RATE, subtype="PCM_16", format="WAV")
-        audio_b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        # Write audio to a temp WAV file — mlx_vlm.generate(audio=[...])
+        # expects file paths, not in-memory buffers.
+        paths.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        wav_path = paths.LOG_DIR / "capture.wav"
+        sf.write(str(wav_path), audio, SAMPLE_RATE, subtype="PCM_16", format="WAV")
+
+        # Build the chat prompt with audio understanding.
+        prompt_text = config.get_prompt()
+        prompt = apply_chat_template(
+            PROCESSOR,
+            MODEL.config,
+            prompt_text,
+            num_audios=1,
+        )
 
         t0 = time.perf_counter()
         try:
-            resp = httpx.post(
-                f"{SERVER_URL}/v1/chat/completions",
-                json={
-                    "model": "gemma-4-E2B-it-Q6_K.gguf",
-                    "messages": [{
-                        "role": "user",
-                        "content": [
-                            {"type": "text", "text": config.get_prompt()},
-                            {"type": "input_audio", "input_audio": {"data": audio_b64, "format": "wav"}},
-                        ],
-                    }],
-                    "temperature": 0,
-                    "max_tokens": 512,
-                    "chat_template_kwargs": {"enable_thinking": False},
-                },
-                timeout=60.0,
+            result = generate(
+                model=MODEL,
+                processor=PROCESSOR,
+                prompt=prompt,
+                audio=[str(wav_path)],
+                max_tokens=512,
+                temperature=0.0,
+                top_p=0.95,
+                top_k=64,
             )
-            resp.raise_for_status()
-        except httpx.HTTPStatusError as e:
-            print(f"[err] server returned {e.response.status_code}:\n{e.response.text}", file=sys.stderr)
-            return
-        except httpx.HTTPError as e:
-            print(f"[err] request failed: {e}", file=sys.stderr)
+        except Exception as e:
+            print(f"[err] generate failed: {e}", file=sys.stderr)
+            traceback.print_exc()
             return
 
         elapsed = time.perf_counter() - t0
-        content = resp.json()["choices"][0]["message"]["content"] or ""
-        content = content.strip()
+        # mlx_vlm.generate() returns a GenerationResult; the transcript is .text.
+        content = (getattr(result, "text", result) or "").strip()
         print(f"[done] {elapsed:.2f}s\n\n{content}\n", flush=True)
         _paste_at_cursor(content)
+
+        # Clean up temp file.
+        wav_path.unlink(missing_ok=True)
     finally:
-        _worker_busy.release()
         if _menubar:
             _menubar.set_idle()
 
@@ -196,7 +215,14 @@ def on_release(key: keyboard.Key) -> bool | None:
         if _menubar:
             _menubar.set_idle()
         if audio is not None:
-            threading.Thread(target=_transcribe_and_paste, args=(audio,), daemon=True).start()
+            # Hand off to the inference thread rather than spawning one per
+            # capture: generate() must run on the thread that imported mlx_vlm.
+            # _worker_busy gates overlapping captures and is released by the
+            # inference loop once this job finishes.
+            if _worker_busy.acquire(blocking=False):
+                _job_q.put(audio)
+            else:
+                print("[busy] already transcribing; dropping this capture", file=sys.stderr)
     elif key == keyboard.Key.esc:
         _quit_event.set()  # menubar timer picks this up and quits the run loop
         return False  # also stops the listener thread
@@ -204,10 +230,16 @@ def on_release(key: keyboard.Key) -> bool | None:
 
 def _bootstrap_worker() -> None:
     """Runs in a daemon thread so the menu-bar UI can appear immediately.
-    Posts status updates through the menubar; on success, starts the listener."""
-    global SERVER_URL, _server_proc, _listener
+
+    This thread owns the entire mlx_vlm lifecycle: it performs the *first*
+    import of mlx_vlm (inside runtime.load_model), loads the model, and then
+    serves every generate() call from _job_q. mlx_vlm binds a GPU stream to
+    whichever thread imports it, and generate() must run on that thread — so all
+    inference is funnelled here instead of onto per-capture worker threads.
+    """
+    global MODEL, PROCESSOR, _listener, generate, apply_chat_template
     try:
-        _server_proc, SERVER_URL = runtime.bootstrap(
+        MODEL, PROCESSOR = runtime.load_model(
             progress=_menubar.set_status if _menubar else None
         )
     except SystemExit as e:
@@ -220,6 +252,11 @@ def _bootstrap_worker() -> None:
             _menubar.set_error(str(e))
         return
 
+    # Safe now: mlx_vlm was first imported above (on THIS thread) by load_model,
+    # so its per-thread GPU stream is bound here — where generate() will run.
+    from mlx_vlm import generate
+    from mlx_vlm.prompt_utils import apply_chat_template
+
     _listener = keyboard.Listener(on_press=on_press, on_release=on_release)
     _listener.start()
     if _menubar:
@@ -229,6 +266,18 @@ def _bootstrap_worker() -> None:
         "Use the menu bar Quit (or ESC) to exit.",
         flush=True,
     )
+
+    # Inference loop — every generate() runs on this thread. _worker_busy is
+    # acquired by on_release (the producer) and released here once done.
+    while not _quit_event.is_set():
+        try:
+            audio = _job_q.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        try:
+            _transcribe_and_paste(audio)
+        finally:
+            _worker_busy.release()
 
 
 def main() -> None:
@@ -241,7 +290,6 @@ def main() -> None:
     finally:
         if _listener is not None:
             _listener.stop()
-        runtime.stop_server(_server_proc)
 
 
 if __name__ == "__main__":

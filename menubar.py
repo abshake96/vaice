@@ -1,8 +1,8 @@
 """macOS menu-bar UI: status icon, bootstrap/error/recording states, prompt editor.
 
-Uses module-level click handlers (rumps's documented pattern) rather than class
-methods — class-method dispatch via @rumps.clicked has been observed broken on
-macOS 26 with rumps 0.4.0.
+The menubar appears immediately; model loading (mlx-vlm) runs on a worker thread
+and reports progress through ``set_status()``. Uses module-level click handlers
+(rumps's documented pattern) rather than class methods.
 """
 
 from __future__ import annotations
@@ -154,7 +154,7 @@ class VaiceMenuBar(rumps.App):
         low = message.lower()
         if "download" in low:
             self._desired_title = _ICON_DOWNLOADING
-        elif "start" in low:
+        elif "load" in low:
             self._desired_title = _ICON_STARTING
         elif "fail" in low or "error" in low:
             self._desired_title = _ICON_ERROR
