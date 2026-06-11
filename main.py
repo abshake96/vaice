@@ -14,7 +14,6 @@ import traceback
 import numpy as np
 import pyperclip
 import sounddevice as sd
-import soundfile as sf
 from pynput import keyboard
 
 # NOTE: mlx_vlm is imported lazily on the inference thread (see _bootstrap_worker),
@@ -159,12 +158,6 @@ def _transcribe_and_paste(audio: np.ndarray) -> None:
         duration = len(audio) / SAMPLE_RATE
         print(f"[rec] {duration:.1f}s captured, transcribing…", flush=True)
 
-        # Write audio to a temp WAV file — mlx_vlm.generate(audio=[...])
-        # expects file paths, not in-memory buffers.
-        paths.LOG_DIR.mkdir(parents=True, exist_ok=True)
-        wav_path = paths.LOG_DIR / "capture.wav"
-        sf.write(str(wav_path), audio, SAMPLE_RATE, subtype="PCM_16", format="WAV")
-
         # Build the chat prompt with audio understanding.
         prompt_text = config.get_prompt()
         prompt = apply_chat_template(
@@ -176,11 +169,16 @@ def _transcribe_and_paste(audio: np.ndarray) -> None:
 
         t0 = time.perf_counter()
         try:
+            # Pass the raw capture in-memory. mlx_vlm.load_audio() accepts an
+            # np.ndarray directly (float32, mono) — but does NOT resample, so
+            # `audio` must already be at the model's feature-extractor rate.
+            # Our capture is 16 kHz mono float32 (see _start_recording), which
+            # matches Gemma's audio encoder.
             result = generate(
                 model=MODEL,
                 processor=PROCESSOR,
                 prompt=prompt,
-                audio=[str(wav_path)],
+                audio=[audio],
                 max_tokens=512,
                 temperature=0.0,
                 top_p=0.95,
@@ -196,9 +194,6 @@ def _transcribe_and_paste(audio: np.ndarray) -> None:
         content = (getattr(result, "text", result) or "").strip()
         print(f"[done] {elapsed:.2f}s\n\n{content}\n", flush=True)
         _paste_at_cursor(content)
-
-        # Clean up temp file.
-        wav_path.unlink(missing_ok=True)
     finally:
         if _menubar:
             _menubar.set_idle()
