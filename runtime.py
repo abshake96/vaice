@@ -10,6 +10,8 @@ import sys
 import time
 from typing import Callable
 
+import config  # safe to import early — no dependency on the HF env vars set below
+
 # Force the legacy single-connection HTTP path. xet's adaptive concurrency
 # controller has been observed to stall on this network (both low and high RTT):
 # it ramps to 100+ sub-connections but per-conn throughput collapses and the
@@ -24,7 +26,49 @@ os.environ.setdefault(os_env_hf, "1")
 import paths
 os.environ.setdefault("HF_HUB_CACHE", str(paths.MODELS_DIR))
 
-MODEL_ID = "mlx-community/gemma-4-E4B-it-qat-4bit"
+# Audio-capable Gemma-4 MLX models, ordered largest → smallest. Only the E2B/E4B
+# variants ship the Conformer audio encoder this app needs (the 12B/26B/31B
+# Gemma-4 models are vision+text only), so model choice is between these two.
+# Both QAT 4-bit; they share the HF_HUB_CACHE dir so they cache side-by-side.
+MODELS: dict[str, dict] = {
+    "E4B": {
+        "id": "mlx-community/gemma-4-E4B-it-qat-4bit",
+        "min_ram_gb": 16,
+        "label": "Gemma 4 E4B — higher quality (~16 GB)",
+    },
+    "E2B": {
+        "id": "mlx-community/gemma-4-E2B-it-qat-4bit",
+        "min_ram_gb": 8,
+        "label": "Gemma 4 E2B — lighter (~8 GB)",
+    },
+}
+_KEYS_LARGEST_FIRST = ("E4B", "E2B")
+DEFAULT_KEY = "E4B"  # fallback if the RAM probe ever fails
+
+
+def total_ram_gb() -> float:
+    """Total physical RAM in GiB (pure stdlib, no psutil)."""
+    return os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE") / 1024**3
+
+
+def auto_select_key() -> str:
+    """Largest model whose min_ram_gb fits this machine; smallest if none do."""
+    try:
+        ram = total_ram_gb()
+    except (ValueError, OSError):
+        return DEFAULT_KEY
+    for key in _KEYS_LARGEST_FIRST:
+        if ram >= MODELS[key]["min_ram_gb"]:
+            return key
+    return _KEYS_LARGEST_FIRST[-1]
+
+
+def resolve_model_key() -> str:
+    """Manual override (config) wins if it names a known model; else auto by RAM."""
+    override = config.get_model()
+    if override in MODELS:
+        return override
+    return auto_select_key()
 
 
 def _check_platform() -> None:
@@ -65,10 +109,13 @@ def load_model(
     # Ensure the models dir exists so HF Hub has somewhere to cache.
     paths.MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
-    _note(f"Loading model {MODEL_ID}…")
+    key = resolve_model_key()
+    model_id = MODELS[key]["id"]
+    source = "manual" if config.get_model() in MODELS else f"auto, {total_ram_gb():.0f} GB RAM"
+    _note(f"Loading model {model_id} [{key}, {source}]…")
     t0 = time.perf_counter()
     try:
-        model, processor = mlx_vlm.load(MODEL_ID)
+        model, processor = mlx_vlm.load(model_id)
     except Exception as e:
         elapsed = time.perf_counter() - t0
         sys.exit(
