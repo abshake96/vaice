@@ -15,9 +15,9 @@ from AppKit import (
     NSAlert,
     NSAlertFirstButtonReturn,
     NSAppearance,
-    NSApp,
     NSApplication,
     NSApplicationActivationPolicyAccessory,
+    NSApplicationActivationPolicyRegular,
     NSBezelBorder,
     NSColor,
     NSImage,
@@ -48,10 +48,27 @@ _app: VaiceMenuBar | None = None
 _quit_event: threading.Event | None = None
 
 
+def _as_foreground_app(thunk):
+    """Run `thunk` (which presents a modal dialog) with the app temporarily a
+    regular foreground app, then restore the prior policy.
+
+    A menu-bar-only app runs with NSApplicationActivationPolicyAccessory
+    (LSUIElement) in the bundle, and such an app can't reliably bring an
+    NSAlert/window to the front with activateIgnoringOtherApps_ alone — the
+    dialog opens behind everything and looks like nothing happened. Flipping to
+    Regular for the dialog's lifetime forces it frontmost; we flip back after."""
+    app = NSApplication.sharedApplication()
+    prev_policy = app.activationPolicy()
+    app.setActivationPolicy_(NSApplicationActivationPolicyRegular)
+    app.activateIgnoringOtherApps_(True)
+    try:
+        return thunk()
+    finally:
+        app.setActivationPolicy_(prev_policy)
+
+
 def _show_prompt_editor(current: str, title: str, info: str) -> tuple[bool, str]:
     """Multi-line NSAlert with an NSTextView. Returns (saved, text)."""
-    NSApp.activateIgnoringOtherApps_(True)
-
     alert = NSAlert.alloc().init()
     alert.setMessageText_(title)
     alert.setInformativeText_(info)
@@ -78,9 +95,8 @@ def _show_prompt_editor(current: str, title: str, info: str) -> tuple[bool, str]
 
     scroll.setDocumentView_(text_view)
     alert.setAccessoryView_(scroll)
-    alert.window().makeKeyAndOrderFront_(None)
 
-    response = alert.runModal()
+    response = _as_foreground_app(alert.runModal)
     if response == NSAlertFirstButtonReturn:
         return True, str(text_view.string())
     return False, ""
@@ -109,13 +125,12 @@ def _on_edit_prompt(_sender) -> None:
 @rumps.clicked("Reset to Default")
 def _on_reset_prompt(_sender) -> None:
     print("[ui] click: Reset to Default", flush=True)
-    NSApp.activateIgnoringOtherApps_(True)
-    if rumps.alert(
+    if _as_foreground_app(lambda: rumps.alert(
         title="Reset system prompt to default?",
         message="This discards any custom instructions you've saved.",
         ok="Reset",
         cancel="Cancel",
-    ):
+    )):
         config.reset_prompt()
         print("[ui] reset system prompt to default", flush=True)
 
@@ -144,13 +159,12 @@ def _on_edit_command_prompt(_sender) -> None:
 @rumps.clicked("Reset Command Prompt")
 def _on_reset_command_prompt(_sender) -> None:
     print("[ui] click: Reset Command Prompt", flush=True)
-    NSApp.activateIgnoringOtherApps_(True)
-    if rumps.alert(
+    if _as_foreground_app(lambda: rumps.alert(
         title="Reset command prompt to default?",
         message="This discards any custom command instructions you've saved.",
         ok="Reset",
         cancel="Cancel",
-    ):
+    )):
         config.reset_command_prompt()
         print("[ui] reset command prompt to default", flush=True)
 
@@ -168,12 +182,11 @@ def _on_select_model(sender) -> None:
     config.set_model(None if key == "auto" else key)
     _app._refresh_model_checks()
     print(f"[ui] model selection → {key}", flush=True)
-    NSApp.activateIgnoringOtherApps_(True)
-    rumps.alert(
+    _as_foreground_app(lambda: rumps.alert(
         title="Model changed",
         message="Restart Vaice to load the new model.",
         ok="OK",
-    )
+    ))
 
 
 @rumps.timer(0.15)
