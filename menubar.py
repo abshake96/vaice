@@ -29,7 +29,6 @@ from Foundation import NSMakeRect, NSMakeSize, NSUserDefaults
 
 import config
 import paths
-import runtime
 
 # Lifecycle icons as (SF Symbol name, red-accent?) tuples. Template symbols are
 # monochrome and auto-tint for light/dark menu bars; the recording state uses a
@@ -108,8 +107,10 @@ def _on_edit_prompt(_sender) -> None:
     try:
         saved, text = _show_prompt_editor(
             config.get_prompt(),
-            "System Prompt",
-            "Instructions sent with every transcription. "
+            "Cleanup Prompt",
+            "Dictation is two passes: a faithful audio transcription, then this "
+            "text cleanup pass (removes fillers, collapses repetitions and "
+            "self-corrections). Editing this tunes the cleanup. "
             "Saved to ~/Library/Application Support/Vaice/config/system_prompt.txt.",
         )
         if saved:
@@ -169,24 +170,56 @@ def _on_reset_command_prompt(_sender) -> None:
         print("[ui] reset command prompt to default", flush=True)
 
 
-def _on_select_model(sender) -> None:
-    """Persist the chosen model (or auto) and prompt for a restart to apply it.
+@rumps.clicked("Edit Personal Info…")
+def _on_edit_personal_info(_sender) -> None:
+    print("[ui] click: Edit Personal Info…", flush=True)
+    try:
+        saved, text = _show_prompt_editor(
+            config.get_personal_info() or config.DEFAULT_PERSONAL_INFO,
+            "Personal Info",
+            "Details about you (name, email, address…) injected into every "
+            "transcription so the model spells them correctly. Leave a label "
+            "blank to omit it. Saved to "
+            "~/Library/Application Support/Vaice/config/personal_info.txt.",
+        )
+        if saved:
+            config.set_personal_info(text)
+            print(f"[ui] saved personal info ({len(text)} chars)", flush=True)
+        else:
+            print("[ui] personal info edit cancelled", flush=True)
+    except Exception as e:
+        print(f"[ui] edit personal info failed: {e}", file=sys.stderr, flush=True)
+        raise
 
-    Passed as the ``callback`` for each Model submenu item; we map the sender
-    back to its key via the app's _model_items registry."""
-    if _app is None:
-        return
-    key = next((k for k, item in _app._model_items.items() if item is sender), None)
-    if key is None:
-        return
-    config.set_model(None if key == "auto" else key)
-    _app._refresh_model_checks()
-    print(f"[ui] model selection → {key}", flush=True)
-    _as_foreground_app(lambda: rumps.alert(
-        title="Model changed",
-        message="Restart Vaice to load the new model.",
-        ok="OK",
-    ))
+
+@rumps.clicked("Edit Vocabulary…")
+def _on_edit_vocabulary(_sender) -> None:
+    print("[ui] click: Edit Vocabulary…", flush=True)
+    try:
+        saved, text = _show_prompt_editor(
+            config.get_vocabulary(),
+            "Vocabulary",
+            "Proper nouns, product names, acronyms, and jargon — one per line. "
+            "Injected so the model spells them correctly. Saved to "
+            "~/Library/Application Support/Vaice/config/vocabulary.txt.",
+        )
+        if saved:
+            config.set_vocabulary(text)
+            print(f"[ui] saved vocabulary ({len(text)} chars)", flush=True)
+        else:
+            print("[ui] vocabulary edit cancelled", flush=True)
+    except Exception as e:
+        print(f"[ui] edit vocabulary failed: {e}", file=sys.stderr, flush=True)
+        raise
+
+
+@rumps.clicked("Use App Context")
+def _on_toggle_context(sender) -> None:
+    """Toggle Accessibility context capture; reflect the new state as a check."""
+    enabled = not config.context_enabled()
+    config.set_context_enabled(enabled)
+    sender.state = 1 if enabled else 0
+    print(f"[ui] app context → {'on' if enabled else 'off'}", flush=True)
 
 
 @rumps.timer(0.15)
@@ -215,20 +248,23 @@ class VaiceMenuBar(rumps.App):
         super().__init__(name="Vaice", title=None, quit_button="Quit")
         # Greyed-by-design info item showing the current phase/status.
         self._status_item = rumps.MenuItem("Initializing…")
-        self._model_menu = self._build_model_menu()
         self.menu = [
             self._status_item,
-            None,                      # separator
-            self._model_menu,
             None,                      # separator
             "Edit System Prompt…",
             "Reset to Default",
             "Edit Command Prompt…",
             "Reset Command Prompt",
+            None,                      # separator
+            "Edit Personal Info…",
+            "Edit Vocabulary…",
+            "Use App Context",
             None,                      # separator before quit
         ]
         # macOS Tahoe auto-disables items whose target can't validate; turn off.
         self.menu._menu.setAutoenablesItems_(False)
+        # Reflect the persisted AX-context toggle as a checkmark (default on).
+        self.menu["Use App Context"].state = 1 if config.context_enabled() else 0
 
         # Icon state is a (SF Symbol name, red?) tuple; the tick applies it when
         # it differs from what's currently shown.
@@ -239,32 +275,6 @@ class VaiceMenuBar(rumps.App):
         global _app, _quit_event
         _app = self
         _quit_event = quit_event
-
-    # --- Model submenu ----------------------------------------------------
-    def _build_model_menu(self) -> rumps.MenuItem:
-        """A 'Model' submenu: 'Auto' + one item per audio-capable model, built
-        from runtime.MODELS so it stays in sync. Items map back to their key via
-        self._model_items in the click handler."""
-        menu = rumps.MenuItem("Model")
-        self._model_items: dict[str, rumps.MenuItem] = {}
-        detected = runtime.auto_select_key()
-        auto_item = rumps.MenuItem(f"Auto (detected: {detected})", callback=_on_select_model)
-        self._model_items["auto"] = auto_item
-        menu.add(auto_item)
-        for key, spec in runtime.MODELS.items():
-            item = rumps.MenuItem(spec["label"], callback=_on_select_model)
-            self._model_items[key] = item
-            menu.add(item)
-        self._refresh_model_checks()
-        return menu
-
-    def _refresh_model_checks(self) -> None:
-        """Checkmark the active choice — the saved key, or 'auto' if unset/unknown."""
-        selected = config.get_model()
-        if selected not in runtime.MODELS:
-            selected = "auto"
-        for key, item in self._model_items.items():
-            item.state = 1 if key == selected else 0
 
     # --- Status icon ------------------------------------------------------
     def _symbol_image(self, name: str, *, red: bool = False) -> NSImage | None:

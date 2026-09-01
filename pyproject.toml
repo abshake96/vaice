@@ -1,12 +1,11 @@
 [project]
 name = "vaice"
 version = "0.1.0"
-description = "Offline voice dictation for macOS — mlx-vlm on Apple Silicon"
+description = "Voice dictation for macOS — OMLX backend (Parakeet ASR + chat cleanup)"
 requires-python = ">=3.12"
 dependencies = [
-    "mlx>=0.21",
-    "mlx-vlm>=0.1",
     "numpy>=2.4.5",
+    "openai>=1.0",
     "pynput>=1.8.2",
     "pyperclip>=1.9.0",
     "rumps>=0.4.0",

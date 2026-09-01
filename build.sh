@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Build Vaice.app via Nuitka (macOS arm64, accessory / menu-bar app).
-# The MLX model is downloaded on first launch into ~/Library/Application Support/Vaice
-# — it is NOT bundled.
+# Inference is served by a local OMLX server over HTTP — no model is bundled and
+# no MLX runtime ships in the app. The app authenticates to OMLX with the key in
+# ~/Library/Application Support/Vaice/config/omlx_api_key.txt (GUI apps don't
+# inherit the shell environment, so the OMLX_API_KEY env var won't reach it).
 set -euo pipefail
 
 cd "$(dirname "$0")"
@@ -29,13 +31,12 @@ uv run --group dev python -m nuitka main.py \
     --include-package=sounddevice \
     --include-package=soundfile \
     --include-package=pyperclip \
-    --include-package=mlx \
-    --include-package=mlx_vlm \
-    --include-package=huggingface_hub \
+    --include-package=openai \
     --include-module=paths \
     --include-module=config \
     --include-module=menubar \
-    --include-module=runtime \
+    --include-module=omlx \
+    --include-module=context \
     --assume-yes-for-downloads \
     --output-dir="$OUTPUT_DIR" \
     --remove-output
@@ -60,23 +61,6 @@ INFO_PLIST="$OUTPUT_DIR/$APP_NAME.app/Contents/Info.plist"
 # every rebuild looks like a fresh app and existing grants don't apply.
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $APP_BUNDLE_ID" "$INFO_PLIST"
 
-# mlx loads its compiled Metal shader library (mlx.metallib) at runtime from the
-# directory next to libmlx.dylib. Nuitka bundles the dylib (a linked library) but
-# NOT the .metallib — it's package *data*, so --include-package=mlx misses it and
-# the GPU backend dies with "Failed to load the default metallib". Nuitka flattens
-# libmlx.dylib into Contents/MacOS/, and mlx searches colocated, so the metallib
-# must land there too.
-MACOS_DIR="$OUTPUT_DIR/$APP_NAME.app/Contents/MacOS"
-# mlx is a namespace package (no __init__.py → __file__ is None), so resolve its
-# directory via __path__.
-MLX_METALLIB=$(uv run python -c "import mlx, pathlib; print(pathlib.Path(list(mlx.__path__)[0]) / 'lib' / 'mlx.metallib')")
-if [ ! -f "$MLX_METALLIB" ]; then
-    echo "ERROR: mlx.metallib not found at '$MLX_METALLIB'" >&2
-    exit 1
-fi
-cp "$MLX_METALLIB" "$MACOS_DIR/mlx.metallib"
-echo "==> bundled mlx.metallib ($(du -h "$MACOS_DIR/mlx.metallib" | cut -f1))"
-
 # Ad-hoc sign with an explicit identifier so TCC sees a stable identity across
 # rebuilds. For real distribution, replace `-` with a Developer ID. Runs last so
 # every post-build edit (Info.plist, metallib) is covered by the signature.
@@ -85,5 +69,6 @@ codesign --force --deep --identifier "$APP_BUNDLE_ID" --sign - "$OUTPUT_DIR/$APP
 echo
 echo "✅ Built $OUTPUT_DIR/$APP_NAME.app"
 echo "Launch with:  open $OUTPUT_DIR/$APP_NAME.app"
-echo "Runtime data: ~/Library/Application Support/$APP_NAME/"
+echo "Requires a running OMLX server; put the API key in:"
+echo "              ~/Library/Application Support/$APP_NAME/config/omlx_api_key.txt"
 echo "Logs:         ~/Library/Logs/$APP_NAME/app.log"

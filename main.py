@@ -1,8 +1,9 @@
 """Voice dictation PoC: hold Right Option → speak → release → cleaned transcript pasted at cursor.
 
-The menu-bar UI comes up immediately; model bootstrap runs on a worker thread
-and reports progress through the menu-bar status item. Inference is in-process
-via mlx-vlm (no external server). Logs go to ~/Library/Logs/Vaice/app.log when bundled.
+The menu-bar UI comes up immediately; a worker thread checks the OMLX server and
+then serves every dictation. Inference is served by a local OMLX server over HTTP
+(see omlx.py) — Parakeet for transcription, a chat LLM for cleanup. Logs go to
+~/Library/Logs/Vaice/app.log when bundled.
 """
 
 import queue
@@ -16,21 +17,14 @@ import pyperclip
 import sounddevice as sd
 from pynput import keyboard
 
-# NOTE: mlx_vlm is imported lazily on the inference thread (see _bootstrap_worker),
-# NOT here. At import time mlx_vlm binds a per-thread GPU stream, and generate()
-# must run on that same thread — importing it on the main thread is what caused
-# "RuntimeError: There is no Stream(gpu, 1) in current thread."
-
 import config
+import context
 import menubar
+import omlx
 import paths
-import runtime
 
-MODEL, PROCESSOR = None, None  # populated by bootstrap worker
-generate = None  # mlx_vlm.generate — bound lazily on the inference thread
-apply_chat_template = None  # mlx_vlm.prompt_utils — bound lazily on the inference thread
 SAMPLE_RATE = 16_000
-MAX_SECONDS = 30  # Gemma 4 audio encoder hard cap
+MAX_SECONDS = 30  # cap push-to-talk captures (Parakeet itself handles long audio)
 PTT_KEY = keyboard.Key.alt_r
 _KEYUP_SETTLE_S = 0.08
 _PASTE_SETTLE_S = 0.15
@@ -38,7 +32,7 @@ SILENCE_DBFS = -45.0  # full-clip RMS below this ⇒ treat as no speech, skip th
 COMMAND_TRIGGER = "command"  # transcripts starting with this enter command mode
 
 _audio_q: queue.Queue[np.ndarray] = queue.Queue()
-_job_q: queue.Queue[np.ndarray] = queue.Queue()  # captures handed to the inference thread
+_job_q: queue.Queue[np.ndarray] = queue.Queue()  # captures handed to the worker thread
 _stream: sd.InputStream | None = None
 _recording = False
 _controller = keyboard.Controller()
@@ -46,6 +40,10 @@ _worker_busy = threading.Lock()
 _quit_event = threading.Event()
 _menubar: menubar.VaiceMenuBar | None = None
 _listener: keyboard.Listener | None = None
+# Accessibility context snapshot, taken at key-down (see _start_recording) so it
+# reflects the field the user was focused on BEFORE releasing the hotkey, and
+# consumed by _transcribe_and_paste. None when capture is disabled/unavailable.
+_pending_context: dict | None = None
 
 
 def _redirect_stdio_to_log() -> None:
@@ -93,13 +91,28 @@ def _audio_cb(indata: np.ndarray, frames: int, time_info, status) -> None:
 
 
 def _start_recording() -> None:
-    global _stream, _recording
+    global _stream, _recording, _pending_context
     if _recording:
         return
     if _worker_busy.locked():
         print("[busy] previous transcription still running; ignoring press", file=sys.stderr)
         return
     _recording = True
+    # Snapshot the focused app/field NOW — at key-down, while it's still the true
+    # dictation target — overlapping with recording. AX reads are quick; this
+    # runs on the pynput listener thread. capture_context never raises.
+    _pending_context = (
+        context.capture_context(include_field_text=True)
+        if config.context_enabled()
+        else None
+    )
+    if _pending_context:
+        print(
+            f"[ctx] {_pending_context.get('app', '?')} / "
+            f"{_pending_context.get('field_role') or 'no-field'} / "
+            f"{'secure' if _pending_context.get('secure') else str(len(_pending_context.get('field_text', '')))+' chars'}",
+            flush=True,
+        )
     while not _audio_q.empty():
         _audio_q.get_nowait()
     _stream = sd.InputStream(
@@ -161,87 +174,97 @@ def _parse_command(text: str) -> str | None:
     return rest or None
 
 
-def _run_generate(prompt_text: str, audio: list[np.ndarray] | None, max_tokens: int) -> str:
-    """One mlx_vlm generation. With `audio` it's the audio→text dictation pass;
-    with `audio=None` it's a text-only pass (command mode). MUST run on the
-    inference thread — see _transcribe_and_paste."""
-    prompt = apply_chat_template(
-        PROCESSOR,
-        MODEL.config,
-        prompt_text,
-        num_audios=1 if audio else 0,
-    )
-    result = generate(
-        model=MODEL,
-        processor=PROCESSOR,
-        prompt=prompt,
-        **({"audio": audio} if audio else {}),
-        max_tokens=max_tokens,
-        temperature=0.0,
-        top_p=0.95,
-        top_k=64,
-    )
-    # mlx_vlm.generate() returns a GenerationResult; the text is .text.
-    return (getattr(result, "text", result) or "").strip()
-
-
 def _transcribe_and_paste(audio: np.ndarray) -> None:
-    """Run mlx_vlm inference on captured audio, paste the result.
+    """Two-pass dictation over the OMLX server, then paste the result.
 
-    MUST be called on the inference thread (the one that imported mlx_vlm and
-    loaded the model). mlx_vlm binds a per-thread GPU stream at import time and
-    generate() asserts that stream exists on the calling thread; running it on
-    any other thread raises:
-        RuntimeError: There is no Stream(gpu, 1) in current thread.
-    The caller (_bootstrap_worker's inference loop) holds _worker_busy for us.
+    Pass 1 (Parakeet ASR) → raw transcript; Pass 2 (chat LLM) → cleaned text.
+    Command mode runs a single chat pass instead of the cleanup. Called on the
+    worker thread, which holds _worker_busy for us. HTTP has no thread affinity,
+    so unlike the old in-process backend there is no GPU-stream constraint here.
     """
-    global MODEL, PROCESSOR
-
-    if MODEL is None or PROCESSOR is None:
-        print("[err] model not loaded yet", file=sys.stderr)
-        if _menubar:
-            _menubar.set_idle()
-        return
     if _menubar:
         _menubar.set_transcribing()
     try:
         duration = len(audio) / SAMPLE_RATE
         print(f"[rec] {duration:.1f}s captured, transcribing…", flush=True)
 
-        # Pass 1 — audio → cleaned transcript. The raw capture is passed
-        # in-memory: mlx_vlm.load_audio() accepts an np.ndarray (float32, mono)
-        # directly but does NOT resample, so it must already be at the model's
-        # feature-extractor rate. Our capture is 16 kHz mono (see
-        # _start_recording), matching Gemma's audio encoder.
+        # Build the shared context preamble once: personal/vocab info (always
+        # injected when set) + the AX snapshot taken at key-down. Parakeet takes
+        # no prompt, so this feeds the CHAT passes only (cleanup + command); the
+        # vocabulary still fixes ASR misspellings during the cleanup pass.
+        preamble = "\n\n".join(filter(None, [
+            config.get_personal_context_block(),
+            context.format_block(_pending_context),
+        ]))
+        # Full context dump for debugging. NOTE: this prints personal info and
+        # captured field text verbatim to app.log — intentional debug aid, not
+        # privacy-safe. The [ctx] summary line at key-down stays concise.
+        if preamble:
+            print(f"[ctx full] injected context preamble:\n{preamble}\n", flush=True)
+        else:
+            print("[ctx full] no context preamble (empty)", flush=True)
+
+        # Pass 1 — audio → RAW transcript via the ASR model. The in-memory 16 kHz
+        # mono float32 capture is WAV-encoded and uploaded (see omlx.transcribe).
         t0 = time.perf_counter()
         try:
-            transcript = _run_generate(config.get_prompt(), [audio], 512)
+            raw = omlx.transcribe(audio, SAMPLE_RATE)
         except Exception as e:
             print(f"[err] transcription failed: {e}", file=sys.stderr)
             traceback.print_exc()
+            if _menubar:
+                _menubar.set_error("OMLX transcription failed")
             return
-        print(f"[done] {time.perf_counter() - t0:.2f}s\n\n{transcript}\n", flush=True)
+        print(f"[raw] {time.perf_counter() - t0:.2f}s\n\n{raw}\n", flush=True)
+        if not raw:
+            print("[raw] empty transcript; nothing to paste", flush=True)
+            return
 
-        # Command mode — if the transcript opens with the trigger word, run a
-        # second, text-only pass that turns the instruction into a snippet, and
-        # paste that instead of the literal transcript.
-        command = _parse_command(transcript)
+        # Command mode — detected on the RAW transcript so the trigger word and
+        # instruction reach the command pass faithfully. Run a chat pass that
+        # turns the instruction into a snippet, paste that, and SKIP the cleanup.
+        command = _parse_command(raw)
         if command is not None:
             if _menubar:
                 _menubar.set_command()
             print(f"[cmd] {command}", flush=True)
             t1 = time.perf_counter()
             try:
-                command_prompt = f"{config.get_command_prompt()}\n\n{command}"
-                snippet = _run_generate(command_prompt, None, 1024)
+                command_prompt = config.get_command_prompt()
+                if preamble:
+                    command_prompt = f"{command_prompt}\n\n{preamble}"
+                command_prompt = f"{command_prompt}\n\n{command}"
+                snippet = omlx.chat(command_prompt, 1024)
             except Exception as e:
                 print(f"[err] command generation failed: {e}", file=sys.stderr)
                 traceback.print_exc()
+                if _menubar:
+                    _menubar.set_error("OMLX command failed")
                 return
             print(f"[cmd done] {time.perf_counter() - t1:.2f}s\n\n{snippet}\n", flush=True)
             _paste_at_cursor(snippet)
         else:
-            _paste_at_cursor(transcript)
+            # Pass 2 — text → cleaned transcript via the chat model. The raw
+            # transcript is appended as a final few-shot turn (`Raw: "…"\nCleaned:`)
+            # so the model continues the example pattern, which is what reliably
+            # gets it to dedupe restarts and drop fillers.
+            t2 = time.perf_counter()
+            try:
+                cleanup_prompt = config.get_prompt()
+                if preamble:
+                    cleanup_prompt = f"{cleanup_prompt}\n\n{preamble}"
+                cleanup_prompt = f'{cleanup_prompt}\n\nRaw: "{raw}"\nCleaned:'
+                cleaned = omlx.chat(cleanup_prompt, 512)
+            except Exception as e:
+                print(f"[err] cleanup failed: {e}", file=sys.stderr)
+                traceback.print_exc()
+                # Fall back to the raw transcript rather than dropping the dictation.
+                cleaned = raw
+            # Guard against a degenerate cleanup (empty/refusal) eating the text.
+            if not cleaned:
+                cleaned = raw
+            print(f"[clean] {time.perf_counter() - t2:.2f}s\n\n{cleaned}\n", flush=True)
+            _paste_at_cursor(cleaned)
     finally:
         if _menubar:
             _menubar.set_idle()
@@ -264,59 +287,49 @@ def on_release(key: keyboard.Key) -> bool | None:
         if _menubar:
             _menubar.set_idle()
         if audio is not None:
-            # Hand off to the inference thread rather than spawning one per
-            # capture: generate() must run on the thread that imported mlx_vlm.
-            # _worker_busy gates overlapping captures and is released by the
-            # inference loop once this job finishes.
+            # Hand off to the single worker thread so captures stay ordered and
+            # don't fire concurrent HTTP calls. _worker_busy gates overlapping
+            # captures and is released by the worker loop once this job finishes.
             if _worker_busy.acquire(blocking=False):
                 _job_q.put(audio)
             else:
                 print("[busy] already transcribing; dropping this capture", file=sys.stderr)
-    elif key == keyboard.Key.esc:
-        _quit_event.set()  # menubar timer picks this up and quits the run loop
-        return False  # also stops the listener thread
+    # NOTE: ESC is intentionally NOT a quit hotkey. The listener is global, so a
+    # stray ESC anywhere would kill the app mid-work. Quit via the menu bar only.
 
 
 def _bootstrap_worker() -> None:
     """Runs in a daemon thread so the menu-bar UI can appear immediately.
 
-    This thread owns the entire mlx_vlm lifecycle: it performs the *first*
-    import of mlx_vlm (inside runtime.load_model), loads the model, and then
-    serves every generate() call from _job_q. mlx_vlm binds a GPU stream to
-    whichever thread imports it, and generate() must run on that thread — so all
-    inference is funnelled here instead of onto per-capture worker threads.
+    With the OMLX backend there is no in-process model to load: this thread does
+    a quick reachability check, starts the keyboard listener, then serves every
+    capture from _job_q over HTTP. The listener still lives here so dictation
+    only arms once we've reported the server's status.
     """
-    global MODEL, PROCESSOR, _listener, generate, apply_chat_template
-    try:
-        MODEL, PROCESSOR = runtime.load_model(
-            progress=_menubar.set_status if _menubar else None
-        )
-    except SystemExit as e:
+    global _listener
+    if _menubar:
+        _menubar.set_status(f"Checking OMLX at {config.OMLX_BASE_URL}…")
+    ok, reason = omlx.check()
+    if ok:
         if _menubar:
-            _menubar.set_error(str(e) or "bootstrap exited")
-        return
-    except Exception as e:
-        traceback.print_exc()
+            _menubar.set_idle()
+        print(f"[omlx] reachable at {config.OMLX_BASE_URL}", flush=True)
+    else:
+        # Non-fatal: arm anyway so a later capture retries — the cause may be
+        # fixed after launch. _transcribe_and_paste surfaces per-request failures.
         if _menubar:
-            _menubar.set_error(str(e))
-        return
-
-    # Safe now: mlx_vlm was first imported above (on THIS thread) by load_model,
-    # so its per-thread GPU stream is bound here — where generate() will run.
-    from mlx_vlm import generate
-    from mlx_vlm.prompt_utils import apply_chat_template
+            _menubar.set_error(f"OMLX: {reason}")
+        print(f"[omlx] NOT ready at {config.OMLX_BASE_URL}: {reason}", file=sys.stderr, flush=True)
 
     _listener = keyboard.Listener(on_press=on_press, on_release=on_release)
     _listener.start()
-    if _menubar:
-        _menubar.set_idle()
     print(
         "Ready. Hold RIGHT OPTION to dictate (max 30s). "
-        "Use the menu bar Quit (or ESC) to exit.",
+        "Use the menu bar Quit to exit.",
         flush=True,
     )
 
-    # Inference loop — every generate() runs on this thread. _worker_busy is
+    # Job loop — each capture is served over HTTP on this thread. _worker_busy is
     # acquired by on_release (the producer) and released here once done.
     while not _quit_event.is_set():
         try:
